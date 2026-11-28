@@ -7,10 +7,11 @@
 // Pipeline per instance: decode the stored PNG to RGBA, measure the
 // image (opaque / grey / distinct colours / single transparent value),
 // pick the cheapest colour form (palette in two orders, grey, RGB,
-// grey+alpha, RGBA), filter every row with the per-row minsum choice
-// (plus a fixed-filter-0 variant for palettes), screen the candidates
-// with zlib level 6, then write the winner with an own optimal-parsing
-// deflate (hash chains + two-pass dynamic programming + dynamic Huffman
+// grey+alpha, RGBA), filter each candidate with every choice its form
+// offers (fixed 0/1/2/4, per-row minsum, pairs and brute for channel
+// forms; minsum, fixed 0, pairs and brute for a palette by luminance),
+// screen the candidates with zlib level 6, then write the winner with
+// an own optimal-parsing deflate (hash chains + three-pass dynamic programming + dynamic Huffman
 // per 64 KiB block, fixed Huffman when that is smaller), always
 // compared against Node zlib level 9, keeping whichever stream is
 // smaller. Every answer is decoded back and compared to the source
@@ -191,14 +192,51 @@ function signedSum(buf: Uint8Array): number {
   return s;
 }
 
-// Filter a whole image. `force` < 0 picks the cheapest filter per row
-// by signed sum (lowest filter type wins ties); `force` 0..4 uses that
-// filter for every row.
+// How many distinct pairs of neighbouring bytes a filtered row holds.
+// `seen` is a shared stamp array and `stamp` must be fresh for this
+// row, so a pair counted in an earlier row never counts here.
+function pairsOf(row: Uint8Array, seen: Uint32Array, stamp: number): number {
+  let n = 0;
+  for (let i = 1; i < row.length; i++) {
+    const pair = (row[i - 1] << 8) | row[i];
+    if (seen[pair] !== stamp) {
+      seen[pair] = stamp;
+      n++;
+    }
+  }
+  return n;
+}
+
+// Per-row filter-choice modes. `force` 0..4 uses that filter for every
+// row. Negative values pick a filter per row: MINSUM by the smallest
+// signed sum, PAIRS by the fewest distinct adjacent byte pairs, BRUTE
+// by the smallest zlib level-4 stream of the row after the 32 KiB
+// already written. Every mode keeps the lowest filter type on a tie.
+const FILTER_MINSUM = -1;
+const FILTER_PAIRS = -2;
+const FILTER_BRUTE = -3;
+const BRUTE_CONTEXT = 32768;
+
+// Filter a whole image. See the FILTER_* modes above for what `force`
+// selects; `force` 0..4 uses that filter for every row.
 function filterImage(samples: Uint8Array, width: number, height: number, bpp: number, force: number): Uint8Array {
   const stride = width * bpp;
   const out = new Uint8Array(height * (stride + 1));
   const trials: Uint8Array[] = [];
   for (let t = 0; t < 5; t++) trials.push(new Uint8Array(stride));
+  const seen = new Uint32Array(65536);
+  let stamp = 0;
+  // Brute trials carry their filter byte, because the zlib stream
+  // measured is exactly the bytes that will be written for the row.
+  let full: Uint8Array[] | null = null;
+  if (force === FILTER_BRUTE) {
+    full = [];
+    for (let t = 0; t < 5; t++) {
+      const r = new Uint8Array(stride + 1);
+      r[0] = t;
+      full.push(r);
+    }
+  }
   let prev = new Uint8Array(stride);
   for (let y = 0; y < height; y++) {
     const row = samples.subarray(y * stride, (y + 1) * stride);
@@ -207,6 +245,30 @@ function filterImage(samples: Uint8Array, width: number, height: number, bpp: nu
       filterRow(trials[force], row, prev, bpp, force);
       out[opos] = force;
       out.set(trials[force], opos + 1);
+    } else if (force === FILTER_PAIRS) {
+      let bestF = 0;
+      let bestPairs = Infinity;
+      for (let f = 0; f < 5; f++) {
+        filterRow(trials[f], row, prev, bpp, f);
+        const c = pairsOf(trials[f], seen, ++stamp);
+        if (c < bestPairs) { bestPairs = c; bestF = f; }
+      }
+      out[opos] = bestF;
+      out.set(trials[bestF], opos + 1);
+    } else if (force === FILTER_BRUTE) {
+      const before = out.subarray(Math.max(0, opos - BRUTE_CONTEXT), opos);
+      let bestF = 0;
+      let bestLen = Infinity;
+      for (let f = 0; f < 5; f++) {
+        const trial = (full as Uint8Array[])[f];
+        filterRow(trial.subarray(1), row, prev, bpp, f);
+        const len = before.length === 0
+          ? deflateSync(trial, { level: 4, memLevel: 9 }).length
+          : deflateSync(trial, { level: 4, memLevel: 9, dictionary: before }).length;
+        if (len < bestLen) { bestLen = len; bestF = f; }
+      }
+      out[opos] = bestF;
+      out.set((full as Uint8Array[])[bestF].subarray(1), opos + 1);
     } else {
       let bestF = 0;
       let bestSum = Infinity;
@@ -502,9 +564,9 @@ function greyForm(key: { r: number; g: number; b: number } | null, opaque: boole
       trns[0] = 0;
       trns[1] = key.r;
     }
-    return { colorType: 0, bpp: 1, plte: null, trns, chainLimit: 16 };
+    return { colorType: 0, bpp: 1, plte: null, trns, chainLimit: 32 }; // [C1] v2 round 2: 16 -> 32
   }
-  return { colorType: 4, bpp: 2, plte: null, trns: null, chainLimit: 16 };
+  return { colorType: 4, bpp: 2, plte: null, trns: null, chainLimit: 32 }; // [C1] v2 round 2: 16 -> 32
 }
 
 function rgbForm(key: { r: number; g: number; b: number } | null, opaque: boolean): Form {
@@ -516,9 +578,9 @@ function rgbForm(key: { r: number; g: number; b: number } | null, opaque: boolea
       trns[3] = key.g;
       trns[5] = key.b;
     }
-    return { colorType: 2, bpp: 3, plte: null, trns, chainLimit: 8 };
+    return { colorType: 2, bpp: 3, plte: null, trns, chainLimit: 32 }; // [C1] v2 round 2: 8 -> 32
   }
-  return { colorType: 6, bpp: 4, plte: null, trns: null, chainLimit: 16 };
+  return { colorType: 6, bpp: 4, plte: null, trns: null, chainLimit: 64 }; // [C1] v2 round 2: 16 -> 64
 }
 
 // Unfiltered samples for a channel form (palette uses indices).
@@ -797,7 +859,7 @@ function dynamicHeader(litLens: Uint8Array, distLens: Uint8Array): DynHeader | n
 }
 
 // ---------------------------------------------------------------------------
-// Optimal deflate: hash chains + two-iteration optimal parse per block
+// Optimal deflate: hash chains + three-iteration optimal parse per block
 // ---------------------------------------------------------------------------
 
 const HEAD = new Int32Array(32768);
@@ -814,10 +876,22 @@ const OP1D = new Uint16Array(BLOCK_SIZE);
 const OP2K = new Uint8Array(BLOCK_SIZE);
 const OP2V = new Uint16Array(BLOCK_SIZE);
 const OP2D = new Uint16Array(BLOCK_SIZE);
+const OP3K = new Uint8Array(BLOCK_SIZE); // [C2] v2 round 2: parse 3 ops
+const OP3V = new Uint16Array(BLOCK_SIZE); // [C2] v2 round 2: parse 3 ops
+const OP3D = new Uint16Array(BLOCK_SIZE); // [C2] v2 round 2: parse 3 ops
 const F1L = new Uint32Array(286);
 const F1D = new Uint32Array(30);
 const F2L = new Uint32Array(286);
 const F2D = new Uint32Array(30);
+const F3L = new Uint32Array(286); // [C2] v2 round 2: parse 3 frequencies
+const F3D = new Uint32Array(30); // [C2] v2 round 2: parse 3 frequencies
+// [C2] v2 round 2: DP cost arrays. huffLengths gives length 0 to
+// symbols absent from a parse, which would make runDP treat them as
+// free; the DP instead pays the fixed-Huffman length for those
+// symbols. These scratch arrays are filled from a parse's lengths
+// before each DP run and never feed dynamicHeader's Kraft check.
+const DPL = new Uint8Array(286);
+const DPD = new Uint8Array(30);
 
 // Pass A: for every position in [start, end), find the longest match
 // (length + distance) by walking the hash chain, most recent first.
@@ -967,6 +1041,14 @@ function emitBlock(w: Writer, kind: Uint8Array, val: Uint16Array, dist: Uint16Ar
   wPutBits(w, litCodes.rev[256], litLens[256]);
 }
 
+// [C2] v2 round 2: build a DP cost array from Huffman lengths: a
+// symbol with length 0 (absent from the parse) costs its
+// fixed-Huffman length, never 0. `lens` itself is never patched —
+// it still feeds dynamicHeader's Kraft check.
+function dpLens(lens: Uint8Array, fixed: Uint8Array, out: Uint8Array): void {
+  for (let s = 0; s < lens.length; s++) out[s] = lens[s] === 0 ? fixed[s] : lens[s];
+}
+
 function compressBlock(data: Uint8Array, start: number, end: number, chainLimit: number, isLast: boolean, w: Writer): void {
   if (PREV.length < data.length) PREV = new Int32Array(data.length);
   scanBlock(data, start, end, chainLimit);
@@ -974,24 +1056,47 @@ function compressBlock(data: Uint8Array, start: number, end: number, chainLimit:
   countFreq(OP1K, OP1V, OP1D, c1, F1L, F1D);
   const litLens1 = huffLengths(F1L, 15);
   const distLens1 = huffLengths(F1D, 15);
-  const c2 = runDP(data, start, end, litLens1, distLens1, OP2K, OP2V, OP2D);
+  // [C2] v2 round 2: parse 2 runs on DP cost arrays, not on the raw
+  // lengths: a symbol absent from parse 1 costs its fixed-Huffman
+  // length, never 0.
+  dpLens(litLens1, FIXED_LIT, DPL);
+  dpLens(distLens1, FIXED_DIST, DPD);
+  const c2 = runDP(data, start, end, DPL, DPD, OP2K, OP2V, OP2D);
   countFreq(OP2K, OP2V, OP2D, c2, F2L, F2D);
   const litLens2 = huffLengths(F2L, 15);
   const distLens2 = huffLengths(F2D, 15);
+  // [C2] v2 round 2: a 3rd iteration (parse 2's frequencies ->
+  // lengths -> parse 3); the best of 6 combos (3 parses x
+  // {fixed, dynamic}) is emitted.
+  dpLens(litLens2, FIXED_LIT, DPL);
+  dpLens(distLens2, FIXED_DIST, DPD);
+  const c3 = runDP(data, start, end, DPL, DPD, OP3K, OP3V, OP3D);
+  countFreq(OP3K, OP3V, OP3D, c3, F3L, F3D);
+  const litLens3 = huffLengths(F3L, 15);
+  const distLens3 = huffLengths(F3D, 15);
   const b1f = 3 + bodyBits(F1L, F1D, FIXED_LIT, FIXED_DIST);
   const h1 = dynamicHeader(litLens1, distLens1);
   const b1d = h1 ? 3 + h1.bits + bodyBits(F1L, F1D, litLens1, distLens1) : Infinity;
   const b2f = 3 + bodyBits(F2L, F2D, FIXED_LIT, FIXED_DIST);
   const h2 = dynamicHeader(litLens2, distLens2);
   const b2d = h2 ? 3 + h2.bits + bodyBits(F2L, F2D, litLens2, distLens2) : Infinity;
-  let best = b2d;
+  const b3f = 3 + bodyBits(F3L, F3D, FIXED_LIT, FIXED_DIST);
+  const h3 = dynamicHeader(litLens3, distLens3);
+  const b3d = h3 ? 3 + h3.bits + bodyBits(F3L, F3D, litLens3, distLens3) : Infinity;
+  // Later parses first on ties (strict < keeps the earliest, best
+  // parse); dynamic before fixed within a parse.
+  let best = b3d;
   let pick = 0;
-  if (b2f < best) { best = b2f; pick = 1; }
-  if (b1d < best) { best = b1d; pick = 2; }
-  if (b1f < best) { best = b1f; pick = 3; }
-  if (pick === 0) emitBlock(w, OP2K, OP2V, OP2D, c2, litLens2, distLens2, isLast, h2);
-  else if (pick === 1) emitBlock(w, OP2K, OP2V, OP2D, c2, FIXED_LIT, FIXED_DIST, isLast, null);
-  else if (pick === 2) emitBlock(w, OP1K, OP1V, OP1D, c1, litLens1, distLens1, isLast, h1);
+  if (b3f < best) { best = b3f; pick = 1; }
+  if (b2d < best) { best = b2d; pick = 2; }
+  if (b2f < best) { best = b2f; pick = 3; }
+  if (b1d < best) { best = b1d; pick = 4; }
+  if (b1f < best) { best = b1f; pick = 5; }
+  if (pick === 0) emitBlock(w, OP3K, OP3V, OP3D, c3, litLens3, distLens3, isLast, h3);
+  else if (pick === 1) emitBlock(w, OP3K, OP3V, OP3D, c3, FIXED_LIT, FIXED_DIST, isLast, null);
+  else if (pick === 2) emitBlock(w, OP2K, OP2V, OP2D, c2, litLens2, distLens2, isLast, h2);
+  else if (pick === 3) emitBlock(w, OP2K, OP2V, OP2D, c2, FIXED_LIT, FIXED_DIST, isLast, null);
+  else if (pick === 4) emitBlock(w, OP1K, OP1V, OP1D, c1, litLens1, distLens1, isLast, h1);
   else emitBlock(w, OP1K, OP1V, OP1D, c1, FIXED_LIT, FIXED_DIST, isLast, null);
 }
 
@@ -1045,30 +1150,39 @@ function encodeImage(rgba: Uint8Array, width: number, height: number): Uint8Arra
     if (form.trns) extra += 12 + form.trns.length;
     screens.push({ form, filtered, score: z.length + extra });
   };
+  // Screen every filter choice a form offers. Channel forms (grey, RGB,
+  // grey+alpha, RGBA) try fixed 0/1/2/4, minsum, pairs and brute; a
+  // palette by luminance adds pairs and brute to its minsum and fixed-0;
+  // a palette by count keeps minsum and fixed-0. The screen's zlib-6
+  // score decides and the first on a tie wins, so extra candidates can
+  // only help, never hurt, the choice.
+  const addChannelScreens = (form: Form, samples: Uint8Array): void => {
+    for (const f of [0, 1, 2, 4]) addScreen(form, filterImage(samples, width, height, form.bpp, f));
+    addScreen(form, filterImage(samples, width, height, form.bpp, FILTER_MINSUM));
+    addScreen(form, filterImage(samples, width, height, form.bpp, FILTER_PAIRS));
+    addScreen(form, filterImage(samples, width, height, form.bpp, FILTER_BRUTE));
+  };
   if (a.colours) {
     for (const order of ['count', 'luminance']) {
       const pal = paletteForm(rgba, a.colours, order);
-      const form: Form = { colorType: 3, bpp: 1, plte: pal.plte, trns: pal.trns, chainLimit: 32 };
-      addScreen(form, filterImage(pal.indices, width, height, 1, -1));
+      const form: Form = { colorType: 3, bpp: 1, plte: pal.plte, trns: pal.trns, chainLimit: 64 }; // [C1] v2 round 2: 32 -> 64
+      addScreen(form, filterImage(pal.indices, width, height, 1, FILTER_MINSUM));
       addScreen(form, filterImage(pal.indices, width, height, 1, 0));
+      if (order === 'luminance') {
+        addScreen(form, filterImage(pal.indices, width, height, 1, FILTER_PAIRS));
+        addScreen(form, filterImage(pal.indices, width, height, 1, FILTER_BRUTE));
+      }
     }
     if (a.grey) {
       const form = greyForm(key, a.opaque);
-      addScreen(form, filterImage(samplesFor(form.colorType, rgba, null), width, height, form.bpp, -1));
+      addChannelScreens(form, samplesFor(form.colorType, rgba, null));
     }
   } else if (a.grey) {
     const form = greyForm(key, a.opaque);
-    addScreen(form, filterImage(samplesFor(form.colorType, rgba, null), width, height, form.bpp, -1));
+    addChannelScreens(form, samplesFor(form.colorType, rgba, null));
   } else {
     const form = rgbForm(key, a.opaque);
-    addScreen(form, filterImage(samplesFor(form.colorType, rgba, null), width, height, form.bpp, -1));
-  }
-  let wi = 0;
-  for (let i = 1; i < screens.length; i++) if (screens[i].score < screens[wi].score) wi = i;
-  let ri = -1;
-  for (let i = 0; i < screens.length; i++) {
-    if (i === wi) continue;
-    if (ri < 0 || screens[i].score < screens[ri].score) ri = i;
+    addChannelScreens(form, samplesFor(form.colorType, rgba, null));
   }
   const tryStream = (entry: ScreenEntry): { entry: ScreenEntry; stream: Uint8Array; total: number } => {
     let stream: Uint8Array;
@@ -1079,9 +1193,18 @@ function encodeImage(rgba: Uint8Array, width: number, height: number): Uint8Arra
     }
     return { entry, stream, total: pngTotalSize(entry.form, stream.length) };
   };
-  let best = tryStream(screens[wi]);
-  if (ri >= 0 && screens[ri].score * 100 <= screens[wi].score * 102) {
-    const alt = tryStream(screens[ri]);
+  // [D] v2 round 2: the screen's zlib-6 ranking is only a proxy, and
+  // with 6-7 candidates per form the true winner can sit 2nd or 3rd
+  // (i004's grey lost to palette at the screen in v1). Run the full
+  // pipeline on the top 3 screened candidates and keep the smallest
+  // total; the first (best-screened) wins on a tie. Replaces the old
+  // winner + runner-up-within-2% rule.
+  const order = screens.map((_, i) => i);
+  order.sort((a, b) => (screens[a].score - screens[b].score) || (a - b));
+  const top = order.slice(0, 3);
+  let best = tryStream(screens[top[0]]);
+  for (let k = 1; k < top.length; k++) {
+    const alt = tryStream(screens[top[k]]);
     if (alt.total < best.total) best = alt;
   }
   const z9 = deflateSync(best.entry.filtered, { level: 9 });
