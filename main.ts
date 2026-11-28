@@ -578,9 +578,9 @@ function rgbForm(key: { r: number; g: number; b: number } | null, opaque: boolea
       trns[3] = key.g;
       trns[5] = key.b;
     }
-    return { colorType: 2, bpp: 3, plte: null, trns, chainLimit: 32 }; // [C1] v2 round 2: 8 -> 32
+    return { colorType: 2, bpp: 3, plte: null, trns, chainLimit: 8 }; // [C1] v2 round 2: 8 -> 32; round 3: 32 -> 16; round 4: 16 -> 8
   }
-  return { colorType: 6, bpp: 4, plte: null, trns: null, chainLimit: 64 }; // [C1] v2 round 2: 16 -> 64
+  return { colorType: 6, bpp: 4, plte: null, trns: null, chainLimit: 16 }; // [C1] v2 round 2: 16 -> 64; round 3: 64 -> 32; round 4: 32 -> 16
 }
 
 // Unfiltered samples for a channel form (palette uses indices).
@@ -1184,6 +1184,18 @@ function encodeImage(rgba: Uint8Array, width: number, height: number): Uint8Arra
     const form = rgbForm(key, a.opaque);
     addChannelScreens(form, samplesFor(form.colorType, rgba, null));
   }
+  // [D] reverted in v2 round 3 (wall trim): the top-3 rule cost 1-2
+  // extra optimalDeflate runs per instance and pushed the wall to
+  // 83 s. Restored the v1 rule: the screening winner plus the best
+  // runner-up, and only if the runner-up's screen score is within
+  // 2% of the winner's. The first wins on a tie (strict <).
+  let wi = 0;
+  for (let i = 1; i < screens.length; i++) if (screens[i].score < screens[wi].score) wi = i;
+  let ri = -1;
+  for (let i = 0; i < screens.length; i++) {
+    if (i === wi) continue;
+    if (ri < 0 || screens[i].score < screens[ri].score) ri = i;
+  }
   const tryStream = (entry: ScreenEntry): { entry: ScreenEntry; stream: Uint8Array; total: number } => {
     let stream: Uint8Array;
     try {
@@ -1193,18 +1205,9 @@ function encodeImage(rgba: Uint8Array, width: number, height: number): Uint8Arra
     }
     return { entry, stream, total: pngTotalSize(entry.form, stream.length) };
   };
-  // [D] v2 round 2: the screen's zlib-6 ranking is only a proxy, and
-  // with 6-7 candidates per form the true winner can sit 2nd or 3rd
-  // (i004's grey lost to palette at the screen in v1). Run the full
-  // pipeline on the top 3 screened candidates and keep the smallest
-  // total; the first (best-screened) wins on a tie. Replaces the old
-  // winner + runner-up-within-2% rule.
-  const order = screens.map((_, i) => i);
-  order.sort((a, b) => (screens[a].score - screens[b].score) || (a - b));
-  const top = order.slice(0, 3);
-  let best = tryStream(screens[top[0]]);
-  for (let k = 1; k < top.length; k++) {
-    const alt = tryStream(screens[top[k]]);
+  let best = tryStream(screens[wi]);
+  if (ri >= 0 && screens[ri].score * 100 <= screens[wi].score * 102) {
+    const alt = tryStream(screens[ri]);
     if (alt.total < best.total) best = alt;
   }
   const z9 = deflateSync(best.entry.filtered, { level: 9 });
